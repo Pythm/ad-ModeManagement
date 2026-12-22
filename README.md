@@ -4,6 +4,8 @@
 
 > 🤖 **Set up with an AI assistant:** the [LLM guide](https://github.com/Pythm/Pythm_AppdaemonApps/blob/master/LLM_GUIDE.md) helps an AI assistant find your own entity ids in Home Assistant and write the configuration. This app's own notes for the assistant are in [LLM.md](LLM.md), and [LLM_CONTROLLERS.md](LLM_CONTROLLERS.md) explains how to program wall switches and remotes that move the house through the day.
 
+> ☕ **Free to use, not free to make.** If this app is useful to you, a small [donation](https://github.com/sponsors/Pythm) helps cover the costs and keeps me maintaining and developing it.
+
 ---
 
 ## 🔍 Features

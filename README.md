@@ -20,6 +20,18 @@
 ---
 
 ## 🚨 Breaking Changes
+### **0.4.0**
+Your YAML keeps working, but check these two if you use `notify_app`:
+
+- **Every recipient in `notify_mobiles` needs a `tracker`** to get `Sensor triggered`, `Door unlock` and `Housekeeping`. These are now only sent to people who are away, and `notify_mobiles` 0.4.0 counts a recipient without `tracker` as home. This also applies to e-mail recipients.
+- **Your own notification app** must accept keys it does not know (`def send_notification(self, **kwargs)`), because the app now also sends `only_when_away` and `critical`.
+
+What is new:
+
+- **Only when away**: With [`notify_mobiles`](https://github.com/Pythm/Pythm_AppdaemonApps#notify_mobiles) 0.4.0 or later, people who are home no longer get the three notifications above. An older version, or Home Assistant `notify`, sends them to everybody as before.
+- **New, optional: `notify_door_unlock`**: choose who gets the `Door unlock` notification, and when. `only_when_away: False` sends it to people at home too, as before. See [Notifications](#-notifications).
+- **New, optional: `agent_gateway`**: an AI agent can decide that `Sensor triggered` and `Door not locked` are critical. See [Let an AI agent decide what is critical](#-let-an-ai-agent-decide-what-is-critical).
+
 ### **0.3.2**
 Nothing to do for most setups. Your YAML keeps working.
 
@@ -81,7 +93,8 @@ The app also uses `pydantic` 2. It is not listed in `requirements.txt`, because 
 
 Other apps:
   - [Lightwand](https://github.com/Pythm/ad-Lightwand) 2.3.0 or later is required (mode names). It is also required if you do not use Lightwand rooms, because this app reads the mode names from Lightwand's `translations_lightmodes.py`. Install it by cloning it.
-  - [Pythm_AppdaemonApps](https://github.com/Pythm/Pythm_AppdaemonApps) is optional. Clone it into your `apps` folder yourself. It has two uses here: its [`notify_mobiles`](https://github.com/Pythm/Pythm_AppdaemonApps#notify_mobiles) app can send the notifications (`notify_app`, see [Notifications](#-notifications)), and `utils_apps` is needed for `snapshot_directory`.
+  - [Pythm_AppdaemonApps](https://github.com/Pythm/Pythm_AppdaemonApps) is optional. Clone it into your `apps` folder yourself. It has two uses here: its [`notify_mobiles`](https://github.com/Pythm/Pythm_AppdaemonApps#notify_mobiles) app can send the notifications (`notify_app`, see [Notifications](#-notifications); 0.4.0 or later is needed to send only to people who are away and for critical notifications), and `utils_apps` is needed for `snapshot_directory`.
+  - [ad-AgentGateway](https://github.com/Pythm/ad-AgentGateway) is optional, and only needed for `agent_gateway`.
 
 Neither `git clone` nor `requirements.txt` installs other repositories automatically, so each repository above has to be installed on its own.
 
@@ -276,16 +289,33 @@ Use either `vacuum:` or `vacuum_event` in ModeManagement, not both. With both se
   ```
 
   A `dependencies` entry naming an app that does not exist prevents that app, and every app that depends on it, from starting, so only add it when `notify_mobiles` is configured. `notify_receiver` is then passed on to it as `message_recipient`.
-- You can also write your own notification app instead, with a `send_notification` function. It is called as `send_notification(message=..., message_title=..., message_recipient=<notify_receiver>, also_if_not_home=True, data=...)`. If the app is not found, a warning is logged and Home Assistant `notify` is used.
+- You can also write your own notification app instead, with a `send_notification` function. It is called as `send_notification(message=..., message_title=..., message_recipient=<notify_receiver>, also_if_not_home=True, only_when_away=True, data=...)`, and with `critical=True` when an agent has decided so. Let it take `**kwargs`, so new keys do not stop it. If the app is not found, a warning is logged and Home Assistant `notify` is used.
 
 Messages sent:
 
-| Title | Message | When |
-|-------|---------|------|
-| `Sensor triggered` | the sensor entity id | A sensor in `alarmsensors` is triggered while nobody is home. |
-| `Door unlock` | `<person entity id> unlocked the door` | The MQTT door is unlocked by a person with a matching `lock_user`. |
-| `Door not locked` | `The door did not lock: <topic>` | The lock has not reported locked after LOCK was sent twice (see [MQTT Door locks](#mqtt-door-locks)). |
-| `Housekeeping` | `Housekeeper <person entity id> entered` | A housekeeper arrives while nobody from the house is home. |
+| Title | Message | When | Sent to |
+|-------|---------|------|---------|
+| `Sensor triggered` | the sensor entity id | A sensor in `alarmsensors` is triggered while nobody is home. | People who are away |
+| `Door unlock` | `<person entity id> unlocked the door` | The MQTT door is unlocked by a person with a matching `lock_user`. | People who are away, or as set in `notify_door_unlock` |
+| `Door not locked` | `The door did not lock: <topic>` | The lock has not reported locked after LOCK was sent twice (see [MQTT Door locks](#mqtt-door-locks)). | Everybody |
+| `Housekeeping` | `Housekeeper <person entity id> entered` | A housekeeper arrives while nobody from the house is home. | People who are away |
+
+"People who are away" needs `notify_mobiles` 0.4.0 or later, which reads the `tracker` of each recipient. A recipient without `tracker` counts as home and does not get these. The `outside_switch` in this app is not known to `notify_mobiles`. **Home Assistant `notify` does not know who is home, so without `notify_app` every message goes to every receiver.**
+
+`Door unlock` can be changed with `notify_door_unlock`. The keys are passed on to `notify_app` and have no effect without it:
+
+```yaml
+  notify_door_unlock:
+    only_when_away: False      # also to people who are home
+```
+
+| Key in `notify_door_unlock` | Default | Description |
+|-----|---------|-------------|
+| `only_when_away` | `True` | Only people who are away. Wins over the two keys below. |
+| `also_if_not_home` | `True` | With `only_when_away: False`: people at home and away. `False`: only people at home. |
+| `wait_until_home` | `False` | With the two keys above set to `False`: a person who is away gets it when they come home. |
+| `max_wait_hours` | (set in `notify_mobiles`) | Longest wait until home. `0` is no limit. |
+| `deliver` | `now` | `now`, `morning` (not in the night) or `daytime`. |
 
 ### 📷 Picture with the alarm notification
 When a sensor in `alarmsensors` is triggered while no one is home, the notification can include a camera picture. Set a camera per sensor, or one for all with `alarm_camera`:
@@ -300,8 +330,46 @@ When a sensor in `alarmsensors` is triggered while no one is home, the notificat
 
 - Default: the picture is fetched by the Companion app from the camera entity (`image: /api/camera_proxy/camera.x` for Android and `entity_id` with the `camera` notification category for iOS). No files are saved and nothing is publicly available. See [Companion app attachments](https://companion.home-assistant.io/docs/notifications/notification-attachments/). Check how it looks on your own phones, as it depends on the camera integration.
 - Optional: set `snapshot_directory` to save snapshots with `utils_apps` from [Pythm_AppdaemonApps](https://github.com/Pythm/Pythm_AppdaemonApps) (add that repository to your AppDaemon `apps` folder). The directory must be inside Home Assistant `www`, be listed in `allowlist_external_dirs` and be visible for AppDaemon. Files in `www` are available at `/local/` **without authentication**. Without `utils_apps` installed, the app logs a warning and uses the camera entity.
-- Only one notification is sent each 10 minutes. A door unlock while nobody is home pauses notifications and alarm media for 20 seconds, but never shortens a longer pause (see [MQTT Door locks](#mqtt-door-locks)).
+- Only one notification is sent each 10 minutes (an [AI agent](#-let-an-ai-agent-decide-what-is-critical) can send that one again as critical). A door unlock while nobody is home pauses notifications and alarm media for 20 seconds, but never shortens a longer pause (see [MQTT Door locks](#mqtt-door-locks)).
 - "Nobody is home" here means nobody except tenants: a housekeeper at home also silences the alarm.
+
+### 🤖 Let an AI agent decide what is critical
+A critical notification makes a sound also when the phone is muted. With [ad-AgentGateway](https://github.com/Pythm/ad-AgentGateway) an AI agent can decide if `Sensor triggered` and `Door not locked` are that important. It is optional, and nothing changes without it.
+
+```yaml
+manageModes:
+  module: modeManagement
+  class: ModeManagement
+  dependencies:
+    - notify_mobiles
+    - agent_gateway
+  notify_app: notify_mobiles
+  agent_gateway: agent_gateway     # the name of the gateway app in your YAML
+  agent_timeout_seconds: 90        # optional
+```
+
+Only add the gateway to `dependencies` when that app exists in your configuration, otherwise apps can fail to start. With it there, this app also restarts when the gateway does.
+
+1. The normal notification is sent at once. It never waits for the agent.
+2. The agent is asked, and has `agent_timeout_seconds` to answer.
+3. If it chooses critical, the notification is sent again as critical with the same `tag`, so it replaces the first one on the phone. The agent can give a new text, for example what it sees in the picture.
+
+Nothing more is sent if the agent chooses normal, does not answer in time or fails, or if AppDaemon restarts this app while it waits. `Door not locked` is not sent again if the door has locked, or the app has unlocked it, before the answer comes. There is at most one question for each notification, so sensors inside the 10 minute pause do not ask again.
+
+**Tell the agent what to do.** The app sends only the facts below. The rest belongs in the agent's own instructions, for example:
+
+> When an app asks about `sensor_triggered`, look at the picture first. Get the file in `snapshot` from Home Assistant, or a new picture from `camera` if there is no `snapshot`. Choose `notify_critical` if you see a person you do not expect, and write what you see in `message`. Choose `notify_normal` for animals, shadows and light. If you cannot get a picture, say so in `message`.
+>
+> When an app asks about `door_not_locked`, choose `notify_critical` if `persons_home` is empty or `mode` is night.
+
+| `kind` | `context` |
+|--------|-----------|
+| `sensor_triggered` | `sensor` (entity id), `camera` (entity id, when the sensor has a camera), `snapshot` (when `snapshot_directory` is used), `message` (the text that was sent) |
+| `door_not_locked` | `doors` (list of MQTT topics), `mode` (the current mode name), `persons_home` (list of the persons in `presence` who are home), `message` |
+
+- `snapshot` is a path like `/local/alarm/image_20260101_120000.jpg`, without a host. The agent must know the address of your Home Assistant. `snapshot_directory` is recommended, because a picture the agent takes itself can be too late.
+- The agent needs access to Home Assistant to use `camera`.
+- For critical notifications on iOS the app must be allowed to send critical alerts. With `notify_app` you need `notify_mobiles` 0.4.0 or later: an older version sends the second notification as a normal one. Without `notify_app` this app makes the notification critical itself.
 
 ### 🔊 Alarm media only on some sensors
 `alarm_media` plays when a sensor is triggered. If you only want a notification from some sensors, for example cameras outside the house, set `play_media: False` on those sensors. The notification is still sent. Media plays at most once each 10 minutes, counted separately from the notification, so an outdoor sensor does not block the alarm from an indoor sensor.
@@ -357,6 +425,9 @@ After a restart the mode stored in `HALightModeText` is used as it is, including
 | `vacuum_earliest_start` | string  | `morning_start_listen_time` | Earliest time of day vacuums are started when leaving. |
 | `vacuum_latest_start` | string    | `"18:00:00"`   | Latest time of day vacuums are started when leaving.                         |
 | `notify_app`         | string     | (optional)     | AppDaemon app with `send_notification`, for example `notify_mobiles` from Pythm_AppdaemonApps (add it to `dependencies`, see [Notifications](#-notifications)). Home Assistant `notify` is used without it. |
+| `notify_door_unlock` | dict       | (optional)     | Who gets the `Door unlock` notification and when, with `notify_app`. See [Notifications](#-notifications). |
+| `agent_gateway`      | string     | (optional)     | Name of an [ad-AgentGateway](https://github.com/Pythm/ad-AgentGateway) app. An AI agent decides if `Sensor triggered` and `Door not locked` are critical. See [Let an AI agent decide what is critical](#-let-an-ai-agent-decide-what-is-critical). |
+| `agent_timeout_seconds` | number  | `90`           | How long the agent has to answer. The gateway's own `timeout_minutes` is the upper limit. |
 | `prevent_vacuum`     | list       | (optional)     | Sensors to prevent vacuum cleaners from running.                            |
 | `turn_on_in_the_morning` | list   | (optional)     | Entities that are exactly `off` are turned on when the mode changes from night to morning or normal between `morning_start_listen_time` and `execute_morning_at`, and at `execute_morning_at` itself. |
 | `turn_off_at_night`  | list       | (optional)     | Entities that are exactly `on` are turned off when night mode is set between `night_start_listen_time` and `execute_night_at`, and at `execute_night_at` itself. A media player that is `playing` or `idle` is not turned off. |

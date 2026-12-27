@@ -26,6 +26,8 @@ Your YAML keeps working, but check these two if you use `notify_app`:
 - **Every recipient in `notify_mobiles` needs a `tracker`** to get `Sensor triggered`, `Door unlock` and `Housekeeping`. These are now only sent to people who are away, and `notify_mobiles` 0.4.0 counts a recipient without `tracker` as home. This also applies to e-mail recipients.
 - **Your own notification app** must accept keys it does not know (`def send_notification(self, **kwargs)`), because the app now also sends `only_when_away` and `critical`.
 
+Update [Pythm_AppdaemonApps](https://github.com/Pythm/Pythm_AppdaemonApps) (`notify_mobiles` 0.4.0) before or together with this app. With an older version everything is sent to everybody as before.
+
 What is new:
 
 - **Only when away**: With [`notify_mobiles`](https://github.com/Pythm/Pythm_AppdaemonApps#notify_mobiles) 0.4.0 or later, people who are home no longer get the three notifications above. An older version, or Home Assistant `notify`, sends them to everybody as before.
@@ -286,9 +288,11 @@ Use either `vacuum:` or `vacuum_event` in ModeManagement, not both. With both se
     dependencies:
       - notify_mobiles
     notify_app: notify_mobiles
+    notify_receiver:
+      - Me                       # a person label in notify_mobiles, not a phone
   ```
 
-  A `dependencies` entry naming an app that does not exist prevents that app, and every app that depends on it, from starting, so only add it when `notify_mobiles` is configured. `notify_receiver` is then passed on to it as `message_recipient`.
+  A `dependencies` entry naming an app that does not exist prevents that app, and every app that depends on it, from starting, and there may be no error in the log. So only add it when `notify_mobiles` is configured. `notify_receiver` is then passed on to it as `message_recipient`.
 - You can also write your own notification app instead, with a `send_notification` function. It is called as `send_notification(message=..., message_title=..., message_recipient=<notify_receiver>, also_if_not_home=True, only_when_away=True, data=...)`, and with `critical=True` when an agent has decided so. Let it take `**kwargs`, so new keys do not stop it. If the app is not found, a warning is logged and Home Assistant `notify` is used.
 
 Messages sent:
@@ -336,6 +340,16 @@ When a sensor in `alarmsensors` is triggered while no one is home, the notificat
 ### 🤖 Let an AI agent decide what is critical
 A critical notification makes a sound also when the phone is muted. With [ad-AgentGateway](https://github.com/Pythm/ad-AgentGateway) an AI agent can decide if `Sensor triggered` and `Door not locked` are that important. It is optional, and nothing changes without it.
 
+**Set it up:**
+
+1. Set up `notify_mobiles` 0.4.0 or later with a `tracker` for every recipient, and set `notify_app` here (see [Notifications](#-notifications)).
+2. Allow critical notifications on each phone and test them: [Set up: critical notifications](https://github.com/Pythm/Pythm_AppdaemonApps#set-up-critical-notifications).
+3. Install [ad-AgentGateway](https://github.com/Pythm/ad-AgentGateway#%EF%B8%8F-installation) and connect it to your agent. Start with its `dry_run`: the agent is asked and its answers are logged, but nothing is sent as critical.
+4. Give the alarm sensors a camera, and set `snapshot_directory` so the picture is taken at once (see [Picture with the alarm notification](#-picture-with-the-alarm-notification)). Files in `www` can be opened without login.
+5. Add the keys below to this app.
+6. Tell the agent what to do, see the text further down. Give it the address of your Home Assistant.
+7. Trigger an alarm sensor while nobody is home, and read the answer in the log of the gateway. Remove `dry_run` when you trust the answers.
+
 ```yaml
 manageModes:
   module: modeManagement
@@ -352,7 +366,7 @@ Only add the gateway to `dependencies` when that app exists in your configuratio
 
 1. The normal notification is sent at once. It never waits for the agent.
 2. The agent is asked, and has `agent_timeout_seconds` to answer.
-3. If it chooses critical, the notification is sent again as critical with the same `tag`, so it replaces the first one on the phone. The agent can give a new text, for example what it sees in the picture.
+3. If it chooses critical, the notification is sent again as critical with the same `tag`. On Android it replaces the first one. An iPhone does not replace with critical notifications, so both can be there. The agent can give a new text, for example what it sees in the picture.
 
 Nothing more is sent if the agent chooses normal, does not answer in time or fails, or if AppDaemon restarts this app while it waits. `Door not locked` is not sent again if the door has locked, or the app has unlocked it, before the answer comes. There is at most one question for each notification, so sensors inside the 10 minute pause do not ask again.
 
@@ -369,7 +383,7 @@ Nothing more is sent if the agent chooses normal, does not answer in time or fai
 
 - `snapshot` is a path like `/local/alarm/image_20260101_120000.jpg`, without a host. The agent must know the address of your Home Assistant. `snapshot_directory` is recommended, because a picture the agent takes itself can be too late.
 - The agent needs access to Home Assistant to use `camera`.
-- For critical notifications on iOS the app must be allowed to send critical alerts. With `notify_app` you need `notify_mobiles` 0.4.0 or later: an older version sends the second notification as a normal one. Without `notify_app` this app makes the notification critical itself.
+- The phone must allow critical notifications (step 2). With a notify group as receiver, set `companion_app: true` on it in `notify_mobiles`. With `notify_app` you need `notify_mobiles` 0.4.0 or later: an older version sends the second notification as a normal one. Without `notify_app` this app makes the notification critical itself.
 
 ### 🔊 Alarm media only on some sensors
 `alarm_media` plays when a sensor is triggered. If you only want a notification from some sensors, for example cameras outside the house, set `play_media: False` on those sensors. The notification is still sent. Media plays at most once each 10 minutes, counted separately from the notification, so an outdoor sensor does not block the alarm from an indoor sensor.

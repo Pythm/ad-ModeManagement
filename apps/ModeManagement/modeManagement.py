@@ -10,11 +10,12 @@
 
     @Pythm / https://github.com/Pythm
 """
-__version__ = "0.3.2"
+__version__ = "0.4.0"
 
 import datetime
 import json
-from typing import Any, Dict, List, Optional, Tuple
+import math
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from appdaemon import adbase as ad
 
@@ -37,6 +38,26 @@ SNAPSHOT_WRITE_DELAY = 2  # seconds. Home Assistant writes the snapshot file aft
 MEDIA_START_DELAY = 8  # seconds. The amplifier needs time to switch source before playback
 VOLUME_RESET_DELAY = 120  # seconds of alarm playback before the volume is set back to normal
 
+# Agent gateway (agent_gateway, see _ask_agent)
+AGENT_CHOICES = ('notify_critical', 'notify_normal')
+AGENT_DEFAULT = 'notify_normal'
+DEFAULT_AGENT_TIMEOUT = 90  # seconds the agent has to answer
+AGENT_SAFETY_MARGIN = 30  # seconds after the timeout until the app stops waiting for the gateway
+
+# Optional keys in notify_door_unlock, passed on to send_notification in the notify app
+DELIVERY_KEYS = ('deliver', 'also_if_not_home', 'only_when_away', 'wait_until_home', 'max_wait_hours')
+
+# Critical notification without a notify app: iOS reads push, Android the rest. notify_mobiles adds the same
+CRITICAL_DATA = {
+    'push': {
+        'sound': {'name': 'default', 'critical': 1, 'volume': 1.0},
+        'interruption-level': 'critical',
+    },
+    'ttl': 0,
+    'priority': 'high',
+    'channel': 'alarm_stream',
+}
+
 # Roles that keep the house out of away mode and silence the alarm.
 MAIN_HOUSE_ROLES = ('adult', 'kid', 'family')
 # Roles that unlock the door when they come home and stop the vacuums.
@@ -55,6 +76,18 @@ def _parse_mode_and_room(mode: str) -> Tuple[str, Optional[str]]:
         return mode, None
     modename, roomname = mode.split('_', 1)
     return modename, roomname
+
+
+def _merge_critical(data:dict, critical:dict = CRITICAL_DATA) -> dict:
+    """ Returns a copy of data with the critical payload added. Values already in data win. """
+    merged = dict(data)
+    for key, value in critical.items():
+        if isinstance(value, dict):
+            current = merged.get(key, {})
+            merged[key] = _merge_critical(current, value) if isinstance(current, dict) else current
+        else:
+            merged.setdefault(key, value)
+    return merged
 
 
 class ModeManagement(ad.ADBase):
@@ -76,6 +109,7 @@ class ModeManagement(ad.ADBase):
         self.MQTT_namespace:str = self.args.get('MQTT_namespace', 'mqtt')
 
         self._setup_notification()
+        self._setup_agent()
         self._setup_times()
         self._setup_vacation()
         self._setup_holidays()
@@ -100,6 +134,12 @@ class ModeManagement(ad.ADBase):
         # Listens for mode events
         self.ADapi.listen_event(self._mode_event, translations.MODE_CHANGE, namespace = self.HASS_namespace)
 
+    def terminate(self) -> None:
+        """ Drops the open questions to the agent. The normal notification has been sent already,
+            and an answer that comes after a reload must not start a timer for the old app.
+        """
+        getattr(self, '_agent_questions', {}).clear()
+
     # ------------------------------------------------------------------
     # Setup helpers. Called once from initialize, in the order above
     # ------------------------------------------------------------------
@@ -114,6 +154,43 @@ class ModeManagement(ad.ADBase):
         # When the running pauses end, so a new shorter pause never cuts a running one short
         self._alarm_pause_end:Optional[datetime.datetime] = None
         self._media_pause_end:Optional[datetime.datetime] = None
+
+        # Who gets the "Door unlock" notification. also_if_not_home is for notify apps that do
+        # not know only_when_away. In notify_mobiles only_when_away wins
+        self.door_unlock_delivery:Dict[str, Any] = {'also_if_not_home': True, 'only_when_away': True}
+        delivery = self.args.get('notify_door_unlock', None) or {}
+        if not isinstance(delivery, dict):
+            self.ADapi.log(
+                f"{self.name}: notify_door_unlock must hold keys like only_when_away, got {delivery!r}. Ignored.",
+                level = 'WARNING'
+            )
+            delivery = {}
+        for key, value in delivery.items():
+            if key not in DELIVERY_KEYS:
+                self.ADapi.log(f"{self.name}: Unknown key {key} in notify_door_unlock. Ignored.", level = 'WARNING')
+            elif value is not None:
+                self.door_unlock_delivery[key] = value
+
+    def _setup_agent(self) -> None:
+        """ Optional ad-AgentGateway app that decides if a notification is critical. """
+        self.agent_gateway_name:Optional[str] = self.args.get('agent_gateway', None)
+        self._agent_questions:Dict[int, Dict[str, Any]] = {} # Open questions by number
+        self._agent_question_number:int = 0
+        self.agent_timeout_seconds:float = DEFAULT_AGENT_TIMEOUT
+        timeout = self.args.get('agent_timeout_seconds', DEFAULT_AGENT_TIMEOUT)
+        if (
+            isinstance(timeout, (int, float))
+            and not isinstance(timeout, bool)
+            and math.isfinite(timeout)
+            and timeout > 0
+        ):
+            self.agent_timeout_seconds = timeout
+        else:
+            self.ADapi.log(
+                f"{self.name}: agent_timeout_seconds must be a number above 0, got {timeout!r}. "
+                f"Using {DEFAULT_AGENT_TIMEOUT}.",
+                level = 'WARNING'
+            )
 
     def _setup_times(self) -> None:
         """ Times for the morning and night routines and the vacuum window. """
@@ -491,6 +568,7 @@ class ModeManagement(ad.ADBase):
     def _notify(self, **kwargs) -> None:
         """ Sends notification with the notify app from args or Home Assistant notify.
             message_recipient defaults to notify_receiver for both paths.
+            Home Assistant notify does not know who is home, so only critical is used there.
         """
         kwargs.setdefault('message_recipient', self.notify_receiver)
         if self.notify_app_name is not None:
@@ -504,6 +582,8 @@ class ModeManagement(ad.ADBase):
             )
         message_title = kwargs.get('message_title', 'Home Assistant')
         data = kwargs.get('data', {'clickAction' : 'noAction'})
+        if kwargs.get('critical', False):
+            data = _merge_critical(data)
         for receiver in _as_list(kwargs['message_recipient']):
             self.ADapi.call_service(f'notify/{receiver}',
                 title = message_title,
@@ -511,6 +591,88 @@ class ModeManagement(ad.ADBase):
                 data = data,
                 namespace = self.HASS_namespace
             )
+
+    def _ask_agent(
+        self, kind:str, context:Dict[str, Any], notification:Dict[str, Any],
+        still_true:Optional[Callable[[], bool]] = None
+    ) -> None:
+        """ Asks the agent gateway if a notification that has just been sent should be critical.
+            If so it is sent again with the same tag, so it replaces the first one on the phone.
+            The alert itself never waits for the agent: without a gateway, without an answer and
+            on every error nothing more happens.
+            still_true is called before the critical notification. False: the reason is gone.
+        """
+        if not self.agent_gateway_name:
+            return
+        gateway = self.ADapi.get_app(self.agent_gateway_name)
+        if gateway is None:
+            self.ADapi.log(
+                f"{self.name}: agent_gateway {self.agent_gateway_name} is not running. {kind} is not asked.",
+                level = 'WARNING'
+            )
+            return
+
+        self._agent_question_number += 1
+        number = self._agent_question_number
+        # The gateway drops its open questions when it is reloaded, so the app has its own timer
+        self._agent_questions[number] = {
+            'kind': kind,
+            'notification': notification,
+            'still_true': still_true,
+            'timer': self.ADapi.run_in(
+                self._agent_no_answer, self.agent_timeout_seconds + AGENT_SAFETY_MARGIN, number = number
+            ),
+        }
+
+        def callback(decision, extra = None) -> None:
+            # Runs in the thread of the gateway: hand over to the thread of this app
+            if number in self._agent_questions:
+                self.ADapi.run_in(self._agent_decision, 0, number = number, decision = decision, extra = extra)
+
+        try:
+            gateway.request(
+                source = self.name,
+                kind = kind,
+                context = dict(context, message = notification['message']),
+                choices = list(AGENT_CHOICES),
+                default = AGENT_DEFAULT,
+                callback = callback,
+                timeout_seconds = self.agent_timeout_seconds,
+            )
+        except Exception as exc:
+            self._cancel_timer(self._agent_questions.pop(number)['timer'])
+            self.ADapi.log(
+                f"{self.name}: agent_gateway {self.agent_gateway_name} could not be asked about {kind}. {exc}",
+                level = 'WARNING'
+            )
+
+    def _agent_no_answer(self, **kwargs) -> None:
+        """ The gateway never called back. The normal notification stands. """
+        question = self._agent_questions.pop(kwargs['number'], None)
+        if question is not None:
+            self.ADapi.log(f"{self.name}: No answer from the agent gateway about {question['kind']}.", level = 'WARNING')
+
+    def _agent_decision(self, **kwargs) -> None:
+        """ The answer from the gateway. Only notify_critical does anything. """
+        question = self._agent_questions.pop(kwargs['number'], None)
+        if question is None:
+            return # Answered already
+        self._cancel_timer(question['timer'])
+        if kwargs['decision'] != 'notify_critical':
+            return
+        still_true = question['still_true']
+        if still_true is not None and not still_true():
+            self.ADapi.log(
+                f"{self.name}: The agent chose critical for {question['kind']}, but it is solved. Not sent again.",
+                level = 'INFO'
+            )
+            return
+        notification = dict(question['notification'], critical = True)
+        extra = kwargs['extra']
+        text = extra.get('message', None) if isinstance(extra, dict) else None
+        if isinstance(text, str) and text.strip():
+            notification['message'] = text
+        self._notify(**notification)
 
     def _fire_mode(self, mode:str) -> None:
         """ Fires MODE_CHANGE. _mode_event stores the mode when the event comes back. """
@@ -806,6 +968,7 @@ class ModeManagement(ad.ADBase):
             # An intended unlock must never be followed by a re-lock from the check
             self._cancel_timer(self._lock_verify_timer)
             self._lock_verify_timer = None
+            self._lock_sent_at = None
             self._cancel_timer(self._unlock_timer) # Restart instead of stacking timers
 
         self._publish_to_doors("/set/auto_relock", "true" if enable else "false")
@@ -831,15 +994,15 @@ class ModeManagement(ad.ADBase):
         self._lock_sent_at = self.ADapi.get_now()
         self._lock_verify_timer = self.ADapi.run_in(self._verify_lock, self.lock_verify_seconds)
 
-    def _verify_lock(self, **kwargs) -> None:
-        """ A door counts as not locked when it has reported unlocked and has not reported
+    def _doors_not_locked(self) -> List[str]:
+        """ The doors that did not follow the last LOCK. Empty when the app has unlocked since.
+            A door counts as not locked when it has reported unlocked and has not reported
             locked since the LOCK was sent. A door that never reported (unknown state) is
             skipped, because a lock that is already locked may not report anything.
             A person who unlocks after the lock reported locked is left alone.
-            First failure: LOCK is sent once more to the doors that failed. Second failure:
-            WARNING and a notification, nothing more is sent.
         """
-        self._lock_verify_timer = None
+        if self._lock_sent_at is None:
+            return []
         failed = []
         for door in self.mqtt_door_lock:
             state = self._door_state.get(str(door))
@@ -848,16 +1011,36 @@ class ModeManagement(ad.ADBase):
             locked_at = state.get('locked_at')
             if locked_at is None or locked_at < self._lock_sent_at:
                 failed.append(str(door))
+        return failed
+
+    def _verify_lock(self, **kwargs) -> None:
+        """ Checks the doors after LOCK, see _doors_not_locked.
+            First failure: LOCK is sent once more to the doors that failed. Second failure:
+            WARNING and a notification, nothing more is sent to the lock.
+        """
+        self._lock_verify_timer = None
+        failed = self._doors_not_locked()
         if not failed:
             return
         doors = ', '.join(failed)
         if self._lock_retried:
             self.ADapi.log(f"{self.name}: door {doors} did not report locked after LOCK was sent twice.", level = 'WARNING')
-            self._notify(
-                message = f"The door did not lock: {doors}",
-                message_title = "Door not locked",
-                also_if_not_home = True,
-                data = {'tag' : 'door_lock_failed'}
+            notification = {
+                'message': f"The door did not lock: {doors}",
+                'message_title': "Door not locked",
+                'also_if_not_home': True,
+                'data': {'tag' : 'door_lock_failed'},
+            }
+            self._notify(**notification)
+            self._ask_agent(
+                kind = 'door_not_locked',
+                context = {
+                    'doors': failed,
+                    'mode': self.current_mode,
+                    'persons_home': [person.person_id for person in self.presence if person.is_home()],
+                },
+                notification = notification,
+                still_true = lambda: any(door in failed for door in self._doors_not_locked())
             )
             return
         self.ADapi.log(f"{self.name}: door {doors} did not report locked {self.lock_verify_seconds} s after LOCK. Sending LOCK again.", level = 'WARNING')
@@ -987,8 +1170,8 @@ class ModeManagement(ad.ADBase):
                 self._notify(
                     message = f"{person.person_id} unlocked the door",
                     message_title = "Door unlock",
-                    also_if_not_home = True,
-                    data = {'tag' : 'last_unlock_user'}
+                    data = {'tag' : 'last_unlock_user'},
+                    **self.door_unlock_delivery
                 )
                 break
 
@@ -1088,6 +1271,7 @@ class ModeManagement(ad.ADBase):
                 message = f"Housekeeper {person.person_id} entered",
                 message_title = "Housekeeping",
                 also_if_not_home = True,
+                only_when_away = True,
                 data = {'tag' : 'last_unlock_user'}
             )
             if self.current_mode in (translations.away, translations.wash):
@@ -1248,9 +1432,11 @@ class ModeManagement(ad.ADBase):
     def _alarm_notification(self, entity:str) -> None:
         """ Notification with a picture if the sensor has a camera. """
         data:Dict[str, Any] = {'tag' : 'sensor_activated_in_modeManagement'}
+        context:Dict[str, Any] = {'sensor': entity} # For the agent
         camera = self.alarm_cameras.get(entity, None)
         delay = 0
         if camera:
+            context['camera'] = camera
             if self._save_image is not None:
                 path = self._save_image(
                     ADapi = self.ADapi,
@@ -1260,6 +1446,7 @@ class ModeManagement(ad.ADBase):
                     namespace = self.HASS_namespace,
                     keep_days = self.snapshot_keep_days,
                 )
+                context['snapshot'] = path
                 data['image'] = path                # Android
                 data['attachment'] = {'url': path}  # iOS
                 delay = SNAPSHOT_WRITE_DELAY
@@ -1269,9 +1456,9 @@ class ModeManagement(ad.ADBase):
                 data['push'] = {'category': 'camera'}               # iOS
 
         if delay:
-            self.ADapi.run_in(self._send_alarm_notification, delay, entity = entity, data = data)
+            self.ADapi.run_in(self._send_alarm_notification, delay, entity = entity, data = data, context = context)
         else:
-            self._send_alarm_notification(entity = entity, data = data)
+            self._send_alarm_notification(entity = entity, data = data, context = context)
 
     def _alarm_media(self) -> None:
         """ Selects source, sets volume and starts the alarm playlists. """
@@ -1294,13 +1481,18 @@ class ModeManagement(ad.ADBase):
             )
 
     def _send_alarm_notification(self, **kwargs) -> None:
-        """ Sends the sensor notification. Called directly or from run_in when a snapshot is written. """
-        self._notify(
-            message = f"{kwargs['entity']}",
-            message_title = "Sensor triggered",
-            also_if_not_home = True,
-            data = kwargs['data']
-        )
+        """ Sends the sensor notification, then asks the agent if it is critical.
+            Called directly or from run_in when a snapshot is written.
+        """
+        notification = {
+            'message': f"{kwargs['entity']}",
+            'message_title': "Sensor triggered",
+            'also_if_not_home': True,
+            'only_when_away': True,
+            'data': kwargs['data'],
+        }
+        self._notify(**notification)
+        self._ask_agent(kind = 'sensor_triggered', context = kwargs['context'], notification = notification)
 
     def _play_alarm_on_speakers(self, **kwargs) -> None:
         """ Plays media after sensor is triggered. """

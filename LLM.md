@@ -19,6 +19,7 @@ manageModes:                        # FireAlarm finds the app by this name (its 
   dependencies:                     # only names of apps that exist in apps.yaml
     - mode_translation              # only if that app is configured
     - notify_mobiles                # only if notify_app is used
+    - agent_gateway                 # only if agent_gateway is used
   HASS_namespace: default
   MQTT_namespace: mqtt              # namespace of the plugin named MQTT in appdaemon.yaml
   country_code: '<ISO code>'        # needs the holidays package
@@ -26,6 +27,14 @@ manageModes:                        # FireAlarm finds the app by this name (its 
   HALightModeText: input_text.xxx
   notify_app: notify_mobiles
   notify_receiver: [<receiver>]     # meaning depends on notify_app, see table
+  notify_door_unlock:               # optional, only with notify_app. Who gets "Door unlock"
+    only_when_away: true            # default. false: people at home too
+    also_if_not_home: true          # default. Used when only_when_away is false
+    wait_until_home: false          # used when both keys above are false
+    max_wait_hours: 10              # default: the setting in notify_mobiles
+    deliver: now                    # now (default), morning, daytime
+  agent_gateway: agent_gateway      # optional, name of an ad-AgentGateway app
+  agent_timeout_seconds: 90         # optional
   family: <light mode name>
   keep_mode_when_outside: input_boolean.xxx
   delay_before_setting_away: 0      # seconds
@@ -118,7 +127,9 @@ Do not decide these from names, rooms or defaults. Wait for the answer before wr
 - **Role of each person:** adult, kid, family (extended family, for example grandparents), housekeeper or tenant. Roles change what happens when they come and go (see below).
 - **Lock user slots:** which person has which `lock_user` number in the door lock. A wrong number sends wrong notifications, and for a housekeeper it can set `wash` mode.
 - **Outside switches:** what each switch means to them (for example "I am in the garden"). While it is on, that person counts as away: the door locks, vacuums may start, and away may be set.
-- **Notifications:** who gets them, and whether `notify_mobiles` is used (it changes what `notify_receiver` must contain).
+- **Notifications:** who gets them, and whether `notify_mobiles` is used (it changes what `notify_receiver` must contain). With `notify_mobiles`, check that every recipient has a `tracker`: without it they count as home and never get `Sensor triggered`, `Door unlock` or `Housekeeping`.
+- **Door unlock notification:** only to people who are away (default), or also at home (`notify_door_unlock: {only_when_away: false}`)?
+- **AI agent (`agent_gateway`):** only if they already have, or want, an agent behind [ad-AgentGateway](https://github.com/Pythm/ad-AgentGateway). Facts about the house (sensor, camera, who is home) are then sent to the agent and its model provider. Ask what they count as critical, and tell them to write it in the agent's own instructions, starting with "look at the picture first". The README has the steps and an example. The snapshot path has no host, so the agent needs the address of Home Assistant. Each phone must allow critical notifications: ask the user to test it.
 - **Door unlock:** should the door unlock by itself when people come home (`unlock_door_when_home`, default off)? Explain that it controls both parts: disabling auto relock and sending UNLOCK, when an adult or family member arrives (also from `away`, not in `night`) and in the morning after night mode (with `morning_sensors`: when the first sensor turns on, not when a button sets the mode). Kids and housekeepers never change the door. Without it the door only locks.
 - **Vacuums:** may they start by themselves when the adults leave, also when only kids are home? Which window (`vacuum_earliest_start` to `vacuum_latest_start`)? Anything that must block them (`prevent_vacuum`)?
 - **Morning and night sensors:** which sensors mean "the house is waking up" or "going to bed"? The first one that turns `on` sets the mode for the **whole house**. Two sensors of one kind: is the second a backup for the first, or in another room (for example a kid's room that should not wake the house)? Only put sensors here that should change the house mode.
@@ -157,6 +168,15 @@ Do not decide these from names, rooms or defaults. Wait for the answer before wr
   - A night variant (`night<Room>`) does not block the unlock on arrival, only plain `night` and `away` do. Intended.
   - A person with `stopMorning` leaving during `morning` while an adult is still home only sets the normal mode.
   - The door state is tracked per topic and only changes count: after LOCK to UNLOCK the app waits 2 s for `last_unlock_user`, notifies at once if user or source changes within 10 s, otherwise after the wait. Unlocks with source `self` and the app's own UNLOCK are not notified. Do not change this to notify on every `UNLOCK` message: Zigbee2MQTT repeats the cached state.
+- **Notifications (0.4.0):**
+  - `Sensor triggered`, `Door unlock` and `Housekeeping` are sent with both `only_when_away=True` and `also_if_not_home=True`. `only_when_away` wins in `notify_mobiles` 0.4.0. The other key keeps older notify apps sending to people who are away. Do not remove it.
+  - `Door not locked` goes to everybody.
+  - Home Assistant `notify` (no `notify_app`) does not know who is home: every receiver gets every message, and `notify_door_unlock` has no effect.
+- **Agent gateway:**
+  - Asked only about `Sensor triggered` (`kind` `sensor_triggered`: `sensor`, `camera`, `snapshot`, `message`) and `Door not locked` (`door_not_locked`: `doors`, `mode`, `persons_home`, `message`). `camera` and `snapshot` are there only when they exist.
+  - The normal notification is always sent first and never waits. Do not change this order. `notify_critical` sends it again with the same `tag` and `critical=True` (an iPhone does not replace the first one then, that is a limit of the Companion app). `notify_normal`, a timeout and every error send nothing more.
+  - `door_not_locked` is not repeated if the door has locked, or the app has unlocked it, before the answer. `sensor_triggered` is repeated also if somebody has come home since.
+  - The app stops waiting 30 seconds after `agent_timeout_seconds`. Open questions are dropped when the app reloads.
 - **Fire modes:**
   - `fire` is never stored as the mode, it only goes into `HALightModeText`.
   - `false-alarm` fires the stored mode again.
@@ -178,7 +198,8 @@ Do not decide these from names, rooms or defaults. Wait for the answer before wr
 ## Dependencies and order
 
 - **Lightwand must be cloned** into `apps/` even without Lightwand rooms. This app imports `translations_lightmodes` from it. Without it, it fails to load.
-- **Never add a name to `dependencies` that is not an app in `apps.yaml`.** It prevents that app and every app that depends on it from starting. Add `mode_translation` only if that app is configured, and `notify_mobiles` only if it is configured.
+- **Never add a name to `dependencies` that is not an app in `apps.yaml`.** It prevents that app and every app that depends on it from starting, and there may be no error in the log. Add `mode_translation` only if that app is configured, and the same for `notify_mobiles` and the agent gateway.
+- **`notify_mobiles` 0.4.0 or later** (Pythm_AppdaemonApps) is needed for "only when away", `notify_door_unlock` and critical notifications. An older version sends to everybody, and never critical. A user's own notify app must accept `**kwargs`.
 - **Without `dependencies: mode_translation`,** translated mode names depend on the order AppDaemon happens to start apps in.
 - **`snapshot_directory`** needs Pythm_AppdaemonApps (`utils_apps`) cloned into `apps/`. Without it the app warns and uses the camera proxy.
 - **`country_code`** needs the Python package `holidays`, and the app needs pydantic 2. With the HA add-on, list packages in `python_packages`.
@@ -199,5 +220,6 @@ Do not decide these from names, rooms or defaults. Wait for the answer before wr
 - **Do not commit or push** unless asked.
 - **Check the log after a change:**
   - Look for `Calling initialize() for <app name>`. With translations, also `Mode translation ready. Language: ...` before it.
-  - There should be no WARNING or ERROR from this app, such as `does not exist`, `Could not use presence entry`, `MQTT plugin not found`, `Not able to convert`, `has no sensor`, `holidays' is not installed`, `utils_apps ... is not installed`, `Not able to get battery level`, or `No vacuum configured` (VacuumManager).
+  - There should be no WARNING or ERROR from this app, such as `does not exist`, `Could not use presence entry`, `MQTT plugin not found`, `Not able to convert`, `has no sensor`, `holidays' is not installed`, `utils_apps ... is not installed`, `Not able to get battery level`, `Unknown key ... in notify_door_unlock`, `agent_timeout_seconds must be`, or `No vacuum configured` (VacuumManager).
+  - With `agent_gateway`: `is not running` means a wrong name or a gateway that did not start, `could not be asked` that the gateway refused the question (see its own log), and `No answer from the agent gateway` that it was restarted while the question was open.
   - There should be no `failed to start`.
